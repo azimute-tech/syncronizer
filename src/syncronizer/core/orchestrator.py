@@ -98,7 +98,17 @@ def _etl_endpoint(ep: Endpoint, fb, store, log, est: EndpointStats) -> None:
     store.ensure_endpoint_table(ep.name)
     incremental = bool(ep.incremental_column)
     watermark = store.get_watermark(ep.name) if incremental else None
-    spec = ep.extract_spec(ExtractContext(last_watermark=watermark))
+    columns = frozenset()
+    table = getattr(ep, "inspect_table", None)
+    if table:
+        columns = frozenset(
+            field["FIELD_NAME"].strip().upper()
+            for field in fb.fetch(
+                "SELECT RDB$FIELD_NAME AS FIELD_NAME FROM RDB$RELATION_FIELDS "
+                "WHERE RDB$RELATION_NAME = ?", (table,)
+            )
+        )
+    spec = ep.extract_spec(ExtractContext(last_watermark=watermark, available_columns=columns))
 
     staged = []
     present_pks = []

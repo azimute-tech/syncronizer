@@ -139,3 +139,11 @@ configuration is done in a **local web panel** the service hosts at
 
 The service runs even with no configuration yet (ETL just waits), so the panel is
 always reachable. The panel binds to localhost only.
+
+## Horários dos fornecimentos
+
+Atualize o agente após a migration 141 e a API compatível do AgroDB. O agente consulta o catálogo do Firebird e inclui apenas as colunas de horário existentes em `CAD_FORNECIMENTO`. Os valores conservam a hora local. Colunas ausentes são omitidas e nulos explícitos são enviados como `null`.
+
+Sem configuração, o agente mantém a consulta e o conteúdo anteriores, sem reenvio de histórico. Para habilitar horários em uma janela limitada, configure `TGC_HORARIOS_DESDE=AAAA-MM-DD` no ambiente do serviço de uma fazenda **antes do primeiro ciclo** e reinicie o serviço. A data de fornecimento é inclusiva e fixa. Escolha um período recente, monitore os envios e confira o relatório de Tratos antes de antecipar a data em etapas. Mantenha o corte configurado após o piloto para preservar os horários nos próximos envios e evitar uma nova mudança de hash. Uma data inválida interrompe a extração de fornecimentos e preserva os demais feeds.
+
+O corte vale apenas para os campos novos. O agente continua detectando correções antigas de quantidades e o dia em aberto permanece fora do envio.

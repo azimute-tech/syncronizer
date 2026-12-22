@@ -129,3 +129,110 @@ def test_send_reconciles_per_item_errors():
         {"index": 1, "chave": "41021", "message": "lote inexistente"}]})
     res = ep.send(http, [_unsent(41020), _unsent(41021)])
     assert res.ok == ["41020"] and [pk for pk, _ in res.failed] == ["41021"]
+
+
+def test_atualizacao_sem_corte_mantem_consulta_e_hash_anteriores(monkeypatch):
+    from syncronizer.core.hashing import row_hash
+
+    monkeypatch.delenv("TGC_HORARIOS_DESDE", raising=False)
+    ep = FornecimentosEndpoint()
+    assert ep.inspect_table is None
+    ctx = ExtractContext(available_columns=frozenset({"CFORN_HORA", "CFORN_DATAREG"}))
+    assert "CFORN_HORA" not in ep.extract_spec(ctx).sql
+    original = ep.transform(_row())
+    current = ep.transform(_row(HORA_TGC="07:11:00", DATA_REGISTRO=date(2026, 8, 6)))
+    assert "HORA_TGC" not in current and "DATA_REGISTRO" not in current
+    assert row_hash(current) == row_hash(original)
+
+
+def test_horarios_opcionais_por_versao_e_data_de_fornecimento(monkeypatch):
+    from datetime import datetime, time
+    from syncronizer.core.hashing import row_hash
+
+    monkeypatch.setenv("TGC_HORARIOS_DESDE", "2026-08-01")
+    ep = FornecimentosEndpoint()
+    ctx = ExtractContext(available_columns=frozenset({"CFORN_HORA", "CFORN_DATAREG"}))
+    sql = ep.extract_spec(ctx).sql
+    assert "CFORN_HORA AS HORA_TGC" in sql and "CFORN_HORA_INI" not in sql
+    assert "CFORN_DATAREG AS DATA_REGISTRO" in sql
+    assert "CFORN_DATAFORNECIDO < CURRENT_DATE" in sql
+    assert "HORA_TGC" not in ep.transform(_row())
+    row = _row(HORA_TGC=time(0, 0), HORA_INICIO=None, HORA_FIM=time(9, 11, 1),
+               DATA_REGISTRO=date(2026, 8, 6), CONTABILIZADO_EM=datetime(2026, 8, 6, 9, 21),
+               ALTERADO_EM="2026-08-07 11:12:23.1234")
+    record = ep.transform(row)
+    assert record["DATA"] == "2026-08-05" and record["DATA_REGISTRO"] == "2026-08-06"
+    assert record["HORA_TGC"] == "00:00:00" and record["HORA_INICIO"] is None
+    assert record["HORA_FIM"] == "09:11:01"
+    assert record["CONTABILIZADO_EM"] == "2026-08-06T09:21:00"
+    assert record["ALTERADO_EM"] == "2026-08-07T11:12:23.1234"
+    assert row_hash(record) == row_hash(ep.transform(row))
+    assert row_hash(record) != row_hash(ep.transform(dict(row, HORA_TGC=time(9, 5))))
+
+
+def test_corte_dos_horarios_nao_corta_kg(monkeypatch):
+    monkeypatch.setenv("TGC_HORARIOS_DESDE", "2026-08-06")
+    ep = FornecimentosEndpoint()
+    old = ep.transform(_row(HORA_TGC="07:11:00"))
+    assert old == ep.transform(_row()) and old["REALIZADO_KG"] == 280.0
+    assert ep.transform(_row(DATA=date(2026, 8, 6), HORA_TGC="07:12:00"))["HORA_TGC"] == "07:12:00"
+
+
+def test_data_invalida_nao_interrompe_inicializacao(monkeypatch):
+    import pytest
+
+    monkeypatch.setenv("TGC_HORARIOS_DESDE", "01/02/2026")
+    ep = FornecimentosEndpoint()
+    with pytest.raises(ValueError, match="TGC_HORARIOS_DESDE"):
+        ep.extract_spec(ExtractContext())
+
+
+def test_orquestrador_descobre_colunas_e_reenvia_correcao(tmp_path, monkeypatch):
+    import logging
+    from datetime import time
+    from syncronizer.core.orchestrator import run_cycle
+    from syncronizer.db.store import ControlStore
+
+    class FakeFirebird:
+        def __init__(self, hour):
+            self.hour = hour
+
+        def connect(self):
+            return self
+
+        def close(self):
+            pass
+
+        def fetch(self, sql, params=()):
+            if "RDB$RELATION_FIELDS" in sql:
+                assert params == ("CAD_FORNECIMENTO",)
+                if self.hour:
+                    yield {"FIELD_NAME": "CFORN_HORA          "}
+                return
+            assert ("CFORN_HORA AS HORA_TGC" in sql) == bool(self.hour)
+            assert "CFORN_HORA_INI" not in sql
+            yield _row(HORA_TGC=self.hour) if self.hour else _row()
+
+    monkeypatch.delenv("TGC_HORARIOS_DESDE", raising=False)
+    ep = FornecimentosEndpoint()
+    store = ControlStore(tmp_path / "controle.db")
+    http = _Http({"inserted": 1, "errors": []})
+
+    def cycle(hour):
+        return run_cycle([ep], FakeFirebird(hour), store, http, logging.getLogger("test"), 100)
+
+    try:
+        assert cycle(None).endpoint(ep.name).sent == 1
+        assert "HORA_TGC" not in http.calls[0][2]["fornecimentos"][0]
+        # Atualização do agente sem habilitar horários na instalação.
+        ep = FornecimentosEndpoint()
+        assert cycle(None).endpoint(ep.name).sent == 0
+        monkeypatch.setenv("TGC_HORARIOS_DESDE", "2026-08-05")
+        ep = FornecimentosEndpoint()
+        assert cycle(None).endpoint(ep.name).sent == 0
+        assert cycle(time(7, 11)).endpoint(ep.name).sent == 1
+        assert cycle(time(7, 11)).endpoint(ep.name).sent == 0
+        assert cycle(time(8, 17)).endpoint(ep.name).sent == 1
+        assert http.calls[-1][2]["fornecimentos"][0]["HORA_TGC"] == "08:17:00"
+    finally:
+        store.close()
