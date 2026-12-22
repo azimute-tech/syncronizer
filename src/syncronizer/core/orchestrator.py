@@ -98,9 +98,21 @@ def _etl_endpoint(ep: Endpoint, fb, store, log, est: EndpointStats) -> None:
     store.ensure_endpoint_table(ep.name)
     incremental = bool(ep.incremental_column)
     watermark = store.get_watermark(ep.name) if incremental else None
-    spec = ep.extract_spec(ExtractContext(last_watermark=watermark))
+    columns = frozenset()
+    table = getattr(ep, "inspect_table", None)
+    if table:
+        columns = frozenset(
+            field["FIELD_NAME"].strip().upper()
+            for field in fb.fetch(
+                "SELECT RDB$FIELD_NAME AS FIELD_NAME FROM RDB$RELATION_FIELDS "
+                "WHERE RDB$RELATION_NAME = ?", (table,)
+            )
+        )
+    spec = ep.extract_spec(ExtractContext(last_watermark=watermark, available_columns=columns))
 
     staged = []
+    legacy_hash = getattr(ep, "legacy_hash", None)
+    legacy_hashes = {} if legacy_hash else None
     present_pks = []
     max_wm = watermark
     for row in fb.fetch(spec.sql, spec.params):
@@ -108,11 +120,13 @@ def _etl_endpoint(ep: Endpoint, fb, store, log, est: EndpointStats) -> None:
         record = ep.transform(row)
         pk = ep.make_pk(record)
         staged.append((pk, canonical_json(record), row_hash(record)))
+        if legacy_hashes is not None:
+            legacy_hashes[pk] = legacy_hash(record)
         present_pks.append(pk)
         if incremental:
             max_wm = _watermark_max(max_wm, row.get(ep.incremental_column))
 
-    counts = store.upsert_many(ep.name, staged)
+    counts = store.upsert_many(ep.name, staged, legacy_hashes=legacy_hashes)
     est.inserted = counts["inserted"]
     est.changed = counts["changed"]
     est.unchanged = counts["unchanged"]

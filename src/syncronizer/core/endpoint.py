@@ -36,6 +36,9 @@ class Endpoint(ABC):
     incremental_column: Optional[str] = None  # raw Firebird column; None = full scan
     reconcile_deletes: bool = False           # opt-in tombstoning (full scan only)
 
+    # Tabela a inspecionar quando o feed inclui colunas opcionais do TGC.
+    inspect_table: Optional[str] = None
+
     # --- ETL hooks ---
     @abstractmethod
     def extract_spec(self, ctx: ExtractContext) -> ExtractSpec:

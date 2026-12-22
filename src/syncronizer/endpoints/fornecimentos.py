@@ -44,13 +44,18 @@ aparecer, não vire referência pendurada no destino. NÃO confundir com
 `CFORN_CODRACAOPROD_FORN`, que existem na mesma tabela: o relatório quer a dieta
 efetivamente fornecida.
 
-Acrescentar uma coluna muda todo ``row_hash``, então o primeiro ciclo depois desta
-release re-envia os tratos uma vez. É intencional — o destino está preenchendo a
-coluna nova.
+Por padrão, um trato já enviado no formato antigo só volta à fila quando
+mudar um campo que já era sincronizado. Tratos novos e corrigidos passam a
+incluir os horários. TGC_HORARIOS_DESDE permite reenvio histórico explícito.
 """
 from __future__ import annotations
 
+import os
+from datetime import date, datetime, time
+from typing import Optional
+
 from syncronizer.core.extract import ExtractContext, ExtractSpec
+from syncronizer.core.hashing import row_hash
 from syncronizer.endpoints._common import (
     BatchEndpoint,
     integer,
@@ -59,6 +64,27 @@ from syncronizer.endpoints._common import (
     opt_code,
     req_str,
 )
+
+
+# Hora informada, início, fim, data de cadastro, contabilização e alteração
+# são fatos diferentes. O Firebird devolve hora civil da fazenda, sem offset.
+_TIMING_COLUMNS = {
+    "CFORN_HORA": "HORA_TGC",
+    "CFORN_HORA_INI": "HORA_INICIO",
+    "CFORN_HORA_FIM": "HORA_FIM",
+    "CFORN_DATAREG": "DATA_REGISTRO",
+    "CFORN_DATA_HORA_CONTAB": "CONTABILIZADO_EM",
+    "CFORN_DATA_UPDATE": "ALTERADO_EM",
+}
+_TIMING_KEYS = frozenset(_TIMING_COLUMNS.values())
+
+
+def _local_time(value):
+    if value is None:
+        return None
+    if isinstance(value, (datetime, time)):
+        return value.isoformat()
+    return str(value).strip().replace(" ", "T") or None
 
 
 def _custo(value):
@@ -84,6 +110,18 @@ class FornecimentosEndpoint(BatchEndpoint):
     record_key = "COD_FORNECIMENTO"
     error_key = "chave"
 
+    inspect_table = "CAD_FORNECIMENTO"
+
+    def __init__(self):
+        self.timing_start = os.getenv("TGC_HORARIOS_DESDE", "").strip()
+
+    def legacy_hash(self, record: dict) -> Optional[str]:
+        # A data explícita autoriza completar horários do histórico.
+        # No modo automático, comparar somente com o formato anterior.
+        if self.timing_start or _TIMING_KEYS.isdisjoint(record):
+            return None
+        return row_hash({k: v for k, v in record.items() if k not in _TIMING_KEYS})
+
     _BASE_SQL = """
         SELECT
             f.CFORN_CODIGO         AS COD_FORNECIMENTO,
@@ -104,10 +142,25 @@ class FornecimentosEndpoint(BatchEndpoint):
     """
 
     def extract_spec(self, ctx: ExtractContext) -> ExtractSpec:
-        return ExtractSpec(sql=self._BASE_SQL, params=())
+        # Validar na extração para que uma configuração inválida não impeça
+        # a inicialização do serviço nem o envio dos outros feeds.
+        if self.timing_start:
+            try:
+                self.timing_start = date.fromisoformat(self.timing_start).isoformat()
+            except ValueError as exc:
+                raise ValueError("TGC_HORARIOS_DESDE deve ser uma data AAAA-MM-DD") from exc
+        # Só identificadores da lista fixa entram no SELECT. Versões antigas
+        # omitem a chave, enquanto uma coluna existente vazia envia null.
+        extra = "".join(
+            f",\n            f.{column} AS {alias}"
+            for column, alias in _TIMING_COLUMNS.items()
+            if column in ctx.available_columns
+        )
+        sql = self._BASE_SQL.replace("AS CUSTO_KG_MN", "AS CUSTO_KG_MN" + extra)
+        return ExtractSpec(sql=sql, params=())
 
     def transform(self, row: dict) -> dict:
-        return {
+        record = {
             "COD_FORNECIMENTO": req_str(row.get("COD_FORNECIMENTO")),
             # data do FORNECIMENTO (CFORN_DATAFORNECIDO), nunca a de registro
             "DATA": iso_date(row.get("DATA")),
@@ -127,3 +180,8 @@ class FornecimentosEndpoint(BatchEndpoint):
             # custo 0,0000 = "não informado" do TGC — vira None (ver docstring)
             "CUSTO_KG_MN": _custo(row.get("CUSTO_KG_MN")),
         }
+        if not self.timing_start or (record["DATA"] or "") >= self.timing_start:
+            for key in _TIMING_COLUMNS.values():
+                if key in row:
+                    record[key] = iso_date(row[key]) if key == "DATA_REGISTRO" else _local_time(row[key])
+        return record

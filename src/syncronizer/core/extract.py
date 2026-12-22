@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import FrozenSet, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -23,3 +23,5 @@ class ExtractContext:
     """State handed to ``Endpoint.extract_spec`` (e.g. the last watermark)."""
 
     last_watermark: Optional[str] = None
+    # Só consultado por feeds que suportam diferentes versões da mesma tabela.
+    available_columns: FrozenSet[str] = frozenset()
