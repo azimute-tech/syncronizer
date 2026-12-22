@@ -44,16 +44,18 @@ aparecer, não vire referência pendurada no destino. NÃO confundir com
 `CFORN_CODRACAOPROD_FORN`, que existem na mesma tabela: o relatório quer a dieta
 efetivamente fornecida.
 
-Cada coluna nova altera o ``row_hash``. Os horários são enviados somente quando
-a instalação configurar TGC_HORARIOS_DESDE e dentro da janela, preservando as
-linhas históricas já sincronizadas e a consulta das versões anteriores.
+Por padrão, um trato já enviado no formato antigo só volta à fila quando
+mudar um campo que já era sincronizado. Tratos novos e corrigidos passam a
+incluir os horários. TGC_HORARIOS_DESDE permite reenvio histórico explícito.
 """
 from __future__ import annotations
 
 import os
 from datetime import date, datetime, time
+from typing import Optional
 
 from syncronizer.core.extract import ExtractContext, ExtractSpec
+from syncronizer.core.hashing import row_hash
 from syncronizer.endpoints._common import (
     BatchEndpoint,
     integer,
@@ -74,6 +76,7 @@ _TIMING_COLUMNS = {
     "CFORN_DATA_HORA_CONTAB": "CONTABILIZADO_EM",
     "CFORN_DATA_UPDATE": "ALTERADO_EM",
 }
+_TIMING_KEYS = frozenset(_TIMING_COLUMNS.values())
 
 
 def _local_time(value):
@@ -107,11 +110,17 @@ class FornecimentosEndpoint(BatchEndpoint):
     record_key = "COD_FORNECIMENTO"
     error_key = "chave"
 
-    # Data fixa inclusiva por instalação. Permite ampliar o histórico em
-    # etapas, sem interromper a correção de kg de datas anteriores ao corte.
+    inspect_table = "CAD_FORNECIMENTO"
+
     def __init__(self):
         self.timing_start = os.getenv("TGC_HORARIOS_DESDE", "").strip()
-        self.inspect_table = "CAD_FORNECIMENTO" if self.timing_start else None
+
+    def legacy_hash(self, record: dict) -> Optional[str]:
+        # A data explícita autoriza completar horários do histórico.
+        # No modo automático, comparar somente com o formato anterior.
+        if self.timing_start or _TIMING_KEYS.isdisjoint(record):
+            return None
+        return row_hash({k: v for k, v in record.items() if k not in _TIMING_KEYS})
 
     _BASE_SQL = """
         SELECT
@@ -135,12 +144,11 @@ class FornecimentosEndpoint(BatchEndpoint):
     def extract_spec(self, ctx: ExtractContext) -> ExtractSpec:
         # Validar na extração para que uma configuração inválida não impeça
         # a inicialização do serviço nem o envio dos outros feeds.
-        if not self.timing_start:
-            return ExtractSpec(sql=self._BASE_SQL, params=())
-        try:
-            self.timing_start = date.fromisoformat(self.timing_start).isoformat()
-        except ValueError as exc:
-            raise ValueError("TGC_HORARIOS_DESDE deve ser uma data AAAA-MM-DD") from exc
+        if self.timing_start:
+            try:
+                self.timing_start = date.fromisoformat(self.timing_start).isoformat()
+            except ValueError as exc:
+                raise ValueError("TGC_HORARIOS_DESDE deve ser uma data AAAA-MM-DD") from exc
         # Só identificadores da lista fixa entram no SELECT. Versões antigas
         # omitem a chave, enquanto uma coluna existente vazia envia null.
         extra = "".join(
@@ -172,7 +180,7 @@ class FornecimentosEndpoint(BatchEndpoint):
             # custo 0,0000 = "não informado" do TGC — vira None (ver docstring)
             "CUSTO_KG_MN": _custo(row.get("CUSTO_KG_MN")),
         }
-        if self.timing_start and (record["DATA"] or "") >= self.timing_start:
+        if not self.timing_start or (record["DATA"] or "") >= self.timing_start:
             for key in _TIMING_COLUMNS.values():
                 if key in row:
                     record[key] = iso_date(row[key]) if key == "DATA_REGISTRO" else _local_time(row[key])

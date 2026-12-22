@@ -93,20 +93,23 @@ class ControlStore:
             self.conn.execute(schema.endpoint_index_ddl(table))
         return table
 
-    def _existing(self, table: str, pks: Sequence[str]) -> Dict[str, Tuple[str, int]]:
-        out: Dict[str, Tuple[str, int]] = {}
+    def _existing(self, table: str, pks: Sequence[str]) -> Dict[str, Tuple[str, int, int]]:
+        out: Dict[str, Tuple[str, int, int]] = {}
         with self._lock:
             for chunk in _chunks(list(pks), _IN_CHUNK):
                 ph = ",".join("?" * len(chunk))
                 cur = self.conn.execute(
-                    f"SELECT pk, row_hash, deleted FROM {table} WHERE pk IN ({ph})",
+                    f"SELECT pk, row_hash, deleted, sent FROM {table} WHERE pk IN ({ph})",
                     list(chunk),
                 )
-                for pk, row_hash, deleted in cur.fetchall():
-                    out[pk] = (row_hash, deleted)
+                for pk, row_hash, deleted, sent in cur.fetchall():
+                    out[pk] = (row_hash, deleted, sent)
         return out
 
-    def upsert_many(self, name: str, staged: Sequence[Tuple[str, str, str]]) -> Dict[str, int]:
+    def upsert_many(
+        self, name: str, staged: Sequence[Tuple[str, str, str]], *,
+        legacy_hashes: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Dict[str, int]:
         """Apply (pk, payload_json, row_hash) rows. Returns {inserted, changed, unchanged}.
 
         New rows and changed rows (hash differs, or row was tombstoned) reset sent=0;
@@ -130,8 +133,11 @@ class ControlStore:
                 counts["inserted"] += 1
                 to_apply.append((pk, payload, row_hash, now, now))
             else:
-                old_hash, old_deleted = existing[pk]
-                if old_hash != row_hash or old_deleted:
+                old_hash, old_deleted, sent = existing[pk]
+                # Uma extensão do formato não justifica reenviar registros
+                # já entregues. Pendências e reativações usam a versão nova.
+                compatible = sent and legacy_hashes is not None and old_hash == legacy_hashes.get(pk)
+                if old_deleted or (old_hash != row_hash and not compatible):
                     counts["changed"] += 1
                     to_apply.append((pk, payload, row_hash, now, now))
                 else:

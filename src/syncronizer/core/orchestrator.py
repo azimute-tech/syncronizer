@@ -111,6 +111,8 @@ def _etl_endpoint(ep: Endpoint, fb, store, log, est: EndpointStats) -> None:
     spec = ep.extract_spec(ExtractContext(last_watermark=watermark, available_columns=columns))
 
     staged = []
+    legacy_hash = getattr(ep, "legacy_hash", None)
+    legacy_hashes = {} if legacy_hash else None
     present_pks = []
     max_wm = watermark
     for row in fb.fetch(spec.sql, spec.params):
@@ -118,11 +120,13 @@ def _etl_endpoint(ep: Endpoint, fb, store, log, est: EndpointStats) -> None:
         record = ep.transform(row)
         pk = ep.make_pk(record)
         staged.append((pk, canonical_json(record), row_hash(record)))
+        if legacy_hashes is not None:
+            legacy_hashes[pk] = legacy_hash(record)
         present_pks.append(pk)
         if incremental:
             max_wm = _watermark_max(max_wm, row.get(ep.incremental_column))
 
-    counts = store.upsert_many(ep.name, staged)
+    counts = store.upsert_many(ep.name, staged, legacy_hashes=legacy_hashes)
     est.inserted = counts["inserted"]
     est.changed = counts["changed"]
     est.unchanged = counts["unchanged"]

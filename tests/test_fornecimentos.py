@@ -131,18 +131,19 @@ def test_send_reconciles_per_item_errors():
     assert res.ok == ["41020"] and [pk for pk, _ in res.failed] == ["41021"]
 
 
-def test_atualizacao_sem_corte_mantem_consulta_e_hash_anteriores(monkeypatch):
+def test_sem_corte_inclui_horarios_e_reconhece_formato_anterior(monkeypatch):
     from syncronizer.core.hashing import row_hash
 
     monkeypatch.delenv("TGC_HORARIOS_DESDE", raising=False)
     ep = FornecimentosEndpoint()
-    assert ep.inspect_table is None
+    assert ep.inspect_table == "CAD_FORNECIMENTO"
     ctx = ExtractContext(available_columns=frozenset({"CFORN_HORA", "CFORN_DATAREG"}))
-    assert "CFORN_HORA" not in ep.extract_spec(ctx).sql
+    assert "CFORN_HORA AS HORA_TGC" in ep.extract_spec(ctx).sql
     original = ep.transform(_row())
     current = ep.transform(_row(HORA_TGC="07:11:00", DATA_REGISTRO=date(2026, 8, 6)))
-    assert "HORA_TGC" not in current and "DATA_REGISTRO" not in current
-    assert row_hash(current) == row_hash(original)
+    assert current["HORA_TGC"] == "07:11:00" and current["DATA_REGISTRO"] == "2026-08-06"
+    assert ep.legacy_hash(current) == row_hash(original)
+    assert ep.legacy_hash(original) is None
 
 
 def test_horarios_opcionais_por_versao_e_data_de_fornecimento(monkeypatch):
@@ -224,9 +225,9 @@ def test_orquestrador_descobre_colunas_e_reenvia_correcao(tmp_path, monkeypatch)
     try:
         assert cycle(None).endpoint(ep.name).sent == 1
         assert "HORA_TGC" not in http.calls[0][2]["fornecimentos"][0]
-        # Atualização do agente sem habilitar horários na instalação.
+        # Mesmo com as colunas disponíveis, a atualização não força o histórico.
         ep = FornecimentosEndpoint()
-        assert cycle(None).endpoint(ep.name).sent == 0
+        assert cycle(time(7, 11)).endpoint(ep.name).sent == 0
         monkeypatch.setenv("TGC_HORARIOS_DESDE", "2026-08-05")
         ep = FornecimentosEndpoint()
         assert cycle(None).endpoint(ep.name).sent == 0
@@ -236,3 +237,71 @@ def test_orquestrador_descobre_colunas_e_reenvia_correcao(tmp_path, monkeypatch)
         assert http.calls[-1][2]["fornecimentos"][0]["HORA_TGC"] == "08:17:00"
     finally:
         store.close()
+
+
+def test_padrao_preserva_enviados_e_inclui_novos_pendentes_e_correcoes(tmp_path, monkeypatch):
+    import logging
+    from syncronizer.core.hashing import canonical_json, row_hash
+    from syncronizer.core.orchestrator import run_cycle
+    from syncronizer.db.store import ControlStore
+
+    monkeypatch.delenv("TGC_HORARIOS_DESDE", raising=False)
+    ep = FornecimentosEndpoint()
+    path = tmp_path / "controle.db"
+    store = ControlStore(path)
+    try:
+        store.ensure_endpoint_table(ep.name)
+        for pk in (1, 2, 3):
+            old = ep.transform(_row(COD_FORNECIMENTO=pk))
+            store.upsert_many(ep.name, [(str(pk), canonical_json(old), row_hash(old))])
+        store.mark_sent(ep.name, ["1", "2"])
+    finally:
+        store.close()
+
+    rows = [
+        _row(COD_FORNECIMENTO=1, HORA_TGC="06:00:00"),
+        _row(COD_FORNECIMENTO=2, HORA_TGC="07:00:00", REALIZADO_KG=Decimal("281")),
+        _row(COD_FORNECIMENTO=3, HORA_TGC="08:00:00"),
+        _row(COD_FORNECIMENTO=4, HORA_TGC="09:00:00"),
+    ]
+
+    class Firebird:
+        def connect(self):
+            return self
+
+        def fetch(self, sql, params):
+            if "RDB$RELATION_FIELDS" in sql:
+                return [{"FIELD_NAME": "CFORN_HORA"}]
+            assert "CFORN_HORA AS HORA_TGC" in sql
+            return rows
+
+    http = _Http({"inserted": 3, "errors": []})
+
+    def cycle():
+        # Reabre o controle como num reinício do serviço.
+        store = ControlStore(path)
+        try:
+            stats = run_cycle([FornecimentosEndpoint()], Firebird(), store, http,
+                              logging.getLogger("test"), 100).endpoint(ep.name)
+            assert not stats.errors
+            return stats
+        finally:
+            store.close()
+
+    stats = cycle()
+    assert (stats.sent, stats.unchanged, stats.changed, stats.inserted) == (3, 1, 2, 1)
+    sent = http.calls[-1][2]["fornecimentos"]
+    assert [(r["COD_FORNECIMENTO"], r["HORA_TGC"]) for r in sent] == [
+        ("2", "07:00:00"), ("3", "08:00:00"), ("4", "09:00:00"),
+    ]
+    assert sent[0]["REALIZADO_KG"] == 281.0
+    assert cycle().sent == 0 and len(http.calls) == 1
+    rows[3]["HORA_TGC"] = "09:15:00"
+    assert cycle().sent == 1
+    assert http.calls[-1][2]["fornecimentos"][0]["HORA_TGC"] == "09:15:00"
+    assert cycle().sent == 0
+    monkeypatch.setenv("TGC_HORARIOS_DESDE", "2026-08-05")
+    assert cycle().sent == 1
+    assert http.calls[-1][2]["fornecimentos"][0]["COD_FORNECIMENTO"] == "1"
+    monkeypatch.delenv("TGC_HORARIOS_DESDE")
+    assert cycle().sent == 0
